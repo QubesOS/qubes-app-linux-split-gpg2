@@ -1,3 +1,31 @@
+split-gpg2 (1.1.17) unstable; urgency=medium
+
+  [ Simon Gaiser ]
+  * Fix Thunderbird tests
+  * Make the "signed_only" Thunderbird test actually signed only
+  * Fix Evolution tests
+  * Make the "signed_only" Evolution test actually signed only
+
+  [ Marek Marczykowski-Górecki ]
+  * tests: fix sending signed but not encrypted emails
+  * tests: use distribution's dogtail package
+  * tests: apply dogtail patch
+  * tests: cleanup Thunderbird tests
+  * tests: add search_cutoff_count context manager to thunderbird tests
+  * tests: Make Thunderbird tests work with dogtail 2.x too
+  * tests: update Evolution tests to work with dogtail 2.x
+
+  [ hippalectryon ]
+  * tests: skip whonix-gateway and pin Whonix clocks in mail client
+    tests
+
+  [ Marek Marczykowski-Górecki ]
+  * tests: adjust save action name in Thunderbird
+  * tests: restore waiting longer for Evolution
+  * ci: drop R4.2
+
+ -- Marek Marczykowski-Górecki <marmarek@invisiblethingslab.com>  Mon, 07 Dec 2026 11:41:19 +0100
+
 split-gpg2 (1.1.16) unstable; urgency=medium
 
   [ Simon Gaiser ]
