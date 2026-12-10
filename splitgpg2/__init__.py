@@ -91,10 +91,16 @@ class GPGErrorCode:
     # see gpg-error.h
     SOURCE_SHIFT = 24
     SOURCE_GPGAGENT = 4
-    ERR_USER_1 = 1024
+    ERR_NO_SECKEY = 17
+    ERR_UNUSABLE_SECKEY = 54
     ERR_NO_SCDAEMON = 119
+    ERR_WRONG_KEY_USAGE = 125
     ERR_ASS_UNKNOWN_CMD = 275
+    ERR_USER_1 = 1024
 
+    NoSecKey = SOURCE_GPGAGENT << SOURCE_SHIFT | ERR_NO_SECKEY
+    UnusableSecKey = SOURCE_GPGAGENT << SOURCE_SHIFT | ERR_UNUSABLE_SECKEY
+    WrongKeyUsage = SOURCE_GPGAGENT << SOURCE_SHIFT | ERR_WRONG_KEY_USAGE
     UnknownIPCCommand = SOURCE_GPGAGENT << SOURCE_SHIFT | ERR_ASS_UNKNOWN_CMD
     NoSCDaemon = SOURCE_GPGAGENT << SOURCE_SHIFT | ERR_NO_SCDAEMON
 
@@ -137,25 +143,38 @@ class BaseKeyInfo:
     fingerprint: Optional[bytes]
     keygrip: Optional[bytes]
     capabilities: bytes
-    __slots__ = ('fingerprint', 'keygrip', 'capabilities')
-    def __init__(self, capabilities: bytes) -> None:
+    is_stub: bool
+    __slots__ = ('fingerprint', 'keygrip', 'capabilities', 'is_stub')
+    def __init__(self, capabilities: bytes, is_stub: bool = False) -> None:
         self.fingerprint = None
         self.keygrip = None
         self.capabilities = capabilities
+        self.is_stub = is_stub
+
+    def can_sign(self) -> bool:
+        # GnuPG prints this key's own usage flags in lower case and the
+        # whole keyblock's combined flags in upper case.
+        return not self.is_stub and any(
+            c in self.capabilities for c in (b's', b'c', b'a')
+        )
+
+    def can_encrypt(self) -> bool:
+        return not self.is_stub and b'e' in self.capabilities
 
 class SubKeyInfo(BaseKeyInfo):
     key: 'KeyInfo'
     __slots__ = ('key',)
-    def __init__(self, capabilities: bytes, key: 'KeyInfo'):
-        super().__init__(capabilities)
+    def __init__(self, capabilities: bytes, key: 'KeyInfo',
+                 is_stub: bool = False):
+        super().__init__(capabilities, is_stub=is_stub)
         self.key = key
 
 class KeyInfo(BaseKeyInfo):
     subkeys: List[SubKeyInfo]
     first_uid: Optional[bytes]
     __slots__ = ('subkeys', 'first_uid')
-    def __init__(self, capabilities: bytes):
-        super().__init__(capabilities)
+    def __init__(self, capabilities: bytes, is_stub: bool = False):
+        super().__init__(capabilities, is_stub=is_stub)
         self.first_uid = None
         self.subkeys = []
 
@@ -224,6 +243,9 @@ class GpgServer:
     options: Dict[bytes, Tuple[OptionHandlingType, Optional[bytes]]]
     commands: Dict[bytes, 'NoneCallback']
     seen_data: bool
+    last_command_ok: bool
+    sign_key_ok: bool
+    decrypt_key_ok: bool
     config_loaded: bool
     agent_unrestricted_socket_path: Optional[str]
     agent_socket_path: Optional[str]
@@ -251,6 +273,9 @@ class GpgServer:
                  'options',
                  'commands',
                  'seen_data',
+                 'last_command_ok',
+                 'sign_key_ok',
+                 'decrypt_key_ok',
                  'config_loaded',
                  'agent_socket_path',
                  'agent_unrestricted_socket_path',
@@ -290,6 +315,9 @@ class GpgServer:
 
         self.seen_data = False
         self.config_loaded = False
+        self.last_command_ok = False
+        self.sign_key_ok = False
+        self.decrypt_key_ok = False
 
         if debug_log:
             handler = logging.FileHandler(debug_log)
@@ -710,6 +738,8 @@ class GpgServer:
     async def command_RESET(self, untrusted_args: Optional[bytes]) -> None:
         if untrusted_args is not None:
             raise Filtered
+        self.sign_key_ok = False
+        self.decrypt_key_ok = False
         await self.send_agent_command(b'RESET', None)
 
     async def command_OPTION(self, untrusted_args: Optional[bytes]) -> None:
@@ -808,15 +838,54 @@ class GpgServer:
 
         await self.send_agent_command(b'GENKEY', b' '.join(args))
 
+    def _lookup_key(self, keygrip: bytes) -> Optional[Union[KeyInfo, SubKeyInfo]]:
+        info = self.keygrip_map.get(keygrip)
+        if info is None:
+            self.update_keygrip_map()
+            info = self.keygrip_map.get(keygrip)
+        return info
+
+    def _reject_unusable_key(self, info: Optional[Union[KeyInfo, SubKeyInfo]]) -> None:
+        if info is not None and info.is_stub:
+            self.fake_respond(
+                b'ERR %d No secret key <GPG Agent>' % GPGErrorCode.NoSecKey
+            )
+        elif info is not None:
+            self.fake_respond(
+                b'ERR %d Wrong key usage <GPG Agent>' % GPGErrorCode.WrongKeyUsage
+            )
+        else:
+            self.fake_respond(
+                b'ERR %d Unusable secret key <GPG Agent>' % GPGErrorCode.UnusableSecKey
+            )
+
     async def command_SIGKEY(self, untrusted_args: Optional[bytes]) -> None:
-        args = self.verify_keygrip_arguments(1, 1, untrusted_args, False)
-        await self.send_agent_command(b'SIGKEY', args)
-        await self.setkeydesc(args)
+        await self.select_key(b'SIGKEY', untrusted_args)
 
     async def command_SETKEY(self, untrusted_args: Optional[bytes]) -> None:
+        await self.select_key(b'SETKEY', untrusted_args)
+
+    async def select_key(self, command: bytes,
+                         untrusted_args: Optional[bytes]) -> None:
         args = self.verify_keygrip_arguments(1, 1, untrusted_args, False)
-        await self.send_agent_command(b'SETKEY', args)
-        await self.setkeydesc(args)
+        # gpg-agent has a single selected key for both SIGKEY and SETKEY,
+        # so every selection attempt invalidates the previous one.
+        self.sign_key_ok = False
+        self.decrypt_key_ok = False
+        info = self._lookup_key(args)
+        if info is not None and not (
+                info.can_sign() if command == b'SIGKEY' else info.can_encrypt()):
+            self._reject_unusable_key(info)
+            return
+        await self.send_agent_command(command, args)
+        if self.last_command_ok:
+            await self.setkeydesc(args)
+            if info is None:
+                self.sign_key_ok = command == b'SIGKEY'
+                self.decrypt_key_ok = command == b'SETKEY'
+            else:
+                self.sign_key_ok = info.can_sign()
+                self.decrypt_key_ok = info.can_encrypt()
 
     async def setkeydesc(self, keygrip: bytes) -> None:
         key: Union[KeyInfo, SubKeyInfo]
@@ -906,10 +975,12 @@ class GpgServer:
             if fields[0] in [b"sec", b""] and primary_key is not None:
                 keys.append(primary_key)
             if fields[0] == b"sec":
-                primary_key = KeyInfo(fields[11])
+                is_stub = len(fields) > 14 and fields[14] == b"#"
+                primary_key = KeyInfo(fields[11], is_stub=is_stub)
             elif fields[0] == b"ssb":
                 assert primary_key is not None, 'subkey before primary key?'
-                subkey = SubKeyInfo(fields[11], primary_key)
+                is_stub = len(fields) > 14 and fields[14] == b"#"
+                subkey = SubKeyInfo(fields[11], primary_key, is_stub=is_stub)
             elif fields[0] == b"fpr":
                 assert primary_key is not None, 'bad output from GnuPG'
                 if subkey is None:
@@ -950,6 +1021,9 @@ class GpgServer:
     async def command_PKDECRYPT(self, untrusted_args: Optional[bytes]) -> None:
         if untrusted_args is not None:
             raise Filtered
+        if not self.decrypt_key_ok:
+            self._reject_unusable_key(None)
+            return
         self.request_timer('PKDECRYPT')
         await self.send_agent_command(b'PKDECRYPT', None)
 
@@ -985,6 +1059,9 @@ class GpgServer:
             if self.cache_nonce_regex.match(untrusted_args[3:]) is None:
                 raise Filtered
         args = untrusted_args
+        if not self.sign_key_ok:
+            self._reject_unusable_key(None)
+            return
 
         self.request_timer('PKSIGN')
 
@@ -1062,6 +1139,7 @@ class GpgServer:
                 cmd_with_args = command + b' ' + args + b'\n'
             else:
                 cmd_with_args = command + b'\n'
+            self.last_command_ok = False
             self.agent_write(cmd_with_args, writer)
             while True:
                 more_expected = await self.handle_agent_response(expected_inquires, reader)
@@ -1121,6 +1199,7 @@ class GpgServer:
             return True
         if untrusted_res in (b'OK', b'ERR'):
             # passthrough to the client and signal command complete
+            self.last_command_ok = untrusted_res == b'OK'
             self.client_write(untrusted_line + b'\n')
             return False
         if untrusted_res == b'INQUIRE':
